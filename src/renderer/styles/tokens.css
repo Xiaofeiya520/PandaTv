@@ -171,3 +171,39 @@
     --z-window: 700; /* 窗口按钮永远在最上面 */
   }
 }
+
+/* ── 界面主题色（设置 → 外观 → 界面颜色）──
+   默认即上面的竹绿；其余主题只覆盖强调色、主操作色与底色微染，
+   文字/线条/填充等语义色保持不变，保证对比度。 */
+@layer tokens {
+  :root[data-theme='pink'] {
+    --c-bg: #140d10; --c-surface: #1c1216; --c-raised: #25181e; --c-raised-2: #30202a;
+    --c-accent: #f49ac1; --c-accent-hover: #f8bcd4; --c-accent-soft: rgb(244 154 193 / 0.16);
+    --c-primary: #f49ac1; --c-primary-hover: #f8bcd4; --c-on-primary: #2a0f1c;
+    --c-glass: rgb(30 19 24 / 0.74); --c-glass-strong: rgb(24 15 19 / 0.9);
+  }
+  :root[data-theme='blue'] {
+    --c-bg: #0b1017; --c-surface: #111926; --c-raised: #172232; --c-raised-2: #1f2d42;
+    --c-accent: #7db4f0; --c-accent-hover: #a3c9f5; --c-accent-soft: rgb(125 180 240 / 0.16);
+    --c-primary: #7db4f0; --c-primary-hover: #a3c9f5; --c-on-primary: #0a1a2e;
+    --c-glass: rgb(17 25 38 / 0.74); --c-glass-strong: rgb(13 20 31 / 0.9);
+  }
+  :root[data-theme='purple'] {
+    --c-bg: #110d18; --c-surface: #191224; --c-raised: #211831; --c-raised-2: #2b2040;
+    --c-accent: #b79af0; --c-accent-hover: #cdb5f5; --c-accent-soft: rgb(183 154 240 / 0.16);
+    --c-primary: #b79af0; --c-primary-hover: #cdb5f5; --c-on-primary: #1d1033;
+    --c-glass: rgb(25 18 36 / 0.74); --c-glass-strong: rgb(19 14 28 / 0.9);
+  }
+  :root[data-theme='orange'] {
+    --c-bg: #150f0a; --c-surface: #1e1610; --c-raised: #281c14; --c-raised-2: #33251a;
+    --c-accent: #f0a35e; --c-accent-hover: #f5bc85; --c-accent-soft: rgb(240 163 94 / 0.16);
+    --c-primary: #f0a35e; --c-primary-hover: #f5bc85; --c-on-primary: #2e1a08;
+    --c-glass: rgb(30 22 16 / 0.74); --c-glass-strong: rgb(24 17 12 / 0.9);
+  }
+  :root[data-theme='red'] {
+    --c-bg: #150c0b; --c-surface: #1e1211; --c-raised: #281817; --c-raised-2: #33201f;
+    --c-accent: #f08a7d; --c-accent-hover: #f5a99e; --c-accent-soft: rgb(240 138 125 / 0.16);
+    --c-primary: #f08a7d; --c-primary-hover: #f5a99e; --c-on-primary: #2e100c;
+    --c-glass: rgb(30 18 17 / 0.74); --c-glass-strong: rgb(24 14 13 / 0.9);
+  }
+}

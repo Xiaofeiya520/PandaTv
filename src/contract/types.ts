@@ -4,7 +4,7 @@
 // 组件、页面一律只用这里的类型，不直接碰接口返回的原始数据。
 // 字段缺失时界面怎么显示：缺什么就不显示什么，绝不显示「暂无」「未知」。
 
-import type { DANMU_COLOR_MODES, FULLSCREEN_CLOCK_MODES, QUALITIES, SPEEDS } from './constants'
+import type { DANMU_COLOR_MODES, QUALITIES, SPEEDS, THEME_COLORS } from './constants'
 
 // ───────────────────────── 内容 ─────────────────────────
 
@@ -139,6 +139,7 @@ export interface Page<T> {
 export type Quality = (typeof QUALITIES)[number]
 export type Speed = (typeof SPEEDS)[number]
 export type DanmuColorMode = (typeof DANMU_COLOR_MODES)[number]
+export type ThemeColor = (typeof THEME_COLORS)[number]
 
 export interface Playback {
   /** 播放地址 */
@@ -225,8 +226,6 @@ export interface Settings {
   lanHistory?: boolean
   /** 自动播放下一集 */
   autoNext: boolean
-  /** 全屏右上角的系统时间，旧版配置默认跟随控件。 */
-  fullscreenClock?: (typeof FULLSCREEN_CLOCK_MODES)[number]
   /** 自动跳过片头片尾 */
   skipIntro: boolean
   /** 默认清晰度 */
@@ -250,6 +249,8 @@ export interface Settings {
   danmuColorMode?: DanmuColorMode
   /** 弹幕屏蔽词列表 */
   danmuBlockWords?: string[]
+  /** 界面主题色（缺省为默认竹绿） */
+  themeColor?: ThemeColor
 }
 
 export interface UserState {

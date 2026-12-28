@@ -17,6 +17,9 @@ export const DANMU_AREAS = [0.25, 0.5, 0.75, 1] as const
 /** 弹幕速度选项 */
 export const DANMU_SPEEDS = [0.75, 1, 1.25, 1.5] as const
 
+/** 界面主题色：默认竹绿 / 粉 / 蓝 / 紫 / 橙 / 红 */
+export const THEME_COLORS = ['default', 'pink', 'blue', 'purple', 'orange', 'red'] as const
+
 /** 弹幕色彩模式：全彩 / 原色 / 纯白 */
 export const DANMU_COLOR_MODES = ['colorful', 'original', 'white'] as const
 
@@ -35,12 +38,9 @@ export const DEFAULT_DANMU = {
   blockWords: [] as readonly string[],
 } as const
 
-export const FULLSCREEN_CLOCK_MODES = ['controls', 'always', 'off'] as const
-
 /** 第一次启动时的设置 */
 export const DEFAULT_SETTINGS: Settings = {
   autoNext: true,
-  fullscreenClock: 'controls',
   skipIntro: true,
   quality: '1080P',
   speed: 1,

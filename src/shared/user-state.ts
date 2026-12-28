@@ -5,9 +5,9 @@ import {
   DANMU_MAX_BLOCK_WORDS,
   DANMU_SPEEDS,
   DEFAULT_SETTINGS,
-  FULLSCREEN_CLOCK_MODES,
   QUALITIES,
   SPEEDS,
+  THEME_COLORS,
 } from '../contract/constants'
 import type { CatalogueIdentity, HistoryEntry, Settings, UserState } from '../contract/types'
 import type { StateAction } from './api'
@@ -78,12 +78,6 @@ function settingsPatch(value: unknown): Partial<Settings> {
       result[key] = normalized
       continue
     }
-    if (key === 'fullscreenClock') {
-      const mode = FULLSCREEN_CLOCK_MODES.find(mode => mode === field)
-      if (!mode) throw new Error('INVALID_INPUT')
-      result.fullscreenClock = mode
-      continue
-    }
     const valid = ['autoNext', 'skipIntro', 'muted', 'danmuEnabled', 'lanHistory'].includes(key)
       ? typeof field === 'boolean'
       : key === 'volume'
@@ -98,6 +92,8 @@ function settingsPatch(value: unknown): Partial<Settings> {
                 ? (DANMU_SPEEDS as readonly number[]).includes(field as number)
                 : key === 'danmuColorMode'
                   ? (DANMU_COLOR_MODES as readonly string[]).includes(field as string)
+                  : key === 'themeColor'
+                    ? (THEME_COLORS as readonly string[]).includes(field as string)
                   : key === 'speed'
                     ? SPEEDS.includes(field as Settings['speed'])
                     : key === 'quality'
@@ -152,20 +148,10 @@ export async function restoreFavoriteListings(
   const missing = state.favorites.filter(id => id.startsWith('vod-') && !state.favoriteListings[id])
   if (!missing.length) return
   const listings: Record<string, CatalogueIdentity> = {}
-  // Older profiles can contain 10,000 IDs. Bound outstanding reads and give
-  // startup rendering a turn even if the cache resolves entirely in memory.
-  const batchSize = 32
-  let failures = 0
-  for (let start = 0; start < missing.length; start += batchSize) {
-    if (start && start % 256 === 0) await new Promise(resolve => setTimeout(resolve, 0))
-    await Promise.all(missing.slice(start, start + batchSize).map(async id => {
-      try {
-        const listing = catalogueIdentity(id, await cachedListing(id))
-        if (listing) listings[id] = listing
-      } catch { failures++ }
-    }))
-  }
-  if (failures) console.info('[metadata] Could not read cached favorites:', failures)
+  await Promise.all(missing.map(async id => {
+    const listing = catalogueIdentity(id, await cachedListing(id))
+    if (listing) listings[id] = listing
+  }))
   if (Object.keys(listings).length) await user.dispatch({ type: 'favorite:restore', listings })
 }
 
@@ -174,20 +160,20 @@ export function parseUserState(text: string): UserState {
   if (!saved || !Array.isArray(saved.favorites) || !Array.isArray(saved.history) || !Array.isArray(saved.searches)) {
     throw new Error('STATE_CORRUPT')
   }
-  // An invalid legacy row must not make other favorites and progress unreadable.
-  const favorites = saved.favorites.filter(id => typeof id === 'string' && idPattern.test(id))
+  saved.favorites.forEach(validId)
   const latest = new Map<string, HistoryEntry>()
   for (const raw of saved.history) {
     try {
       const entry = validateHistory(raw, Number.MAX_SAFE_INTEGER)
-      latest.set(entry.id, mergeProgress(latest.get(entry.id), entry, 'sync'))
+      const previous = latest.get(entry.id)
+      if (!previous || previous.at < entry.at) latest.set(entry.id, entry)
     } catch { /* Keep the other playable records. */ }
   }
   const history = [...latest.values()].sort((a, b) => b.at - a.at).slice(0, 10000)
   const searches = saved.searches.filter(q => typeof q === 'string' && q.length <= 200).map(q => q.trim()).filter(Boolean)
   const settings = loadSettings(saved.settings)
   return withFavoriteListings({
-    favorites: [...new Set(favorites)].slice(0, 10000),
+    favorites: [...new Set(saved.favorites)].slice(0, 10000),
     favoriteListings: {},
     history,
     searches: [...new Set(searches)].slice(0, 8),
