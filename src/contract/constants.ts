@@ -96,3 +96,5 @@ export const OSD_MS = 900
 export const SKIP_EDGE_SECONDS = 2
 /** 播放中每隔多少秒保存一次进度 */
 export const HISTORY_SAVE_SECONDS = 5
+
+// rebuild trigger: runner capacity retry
