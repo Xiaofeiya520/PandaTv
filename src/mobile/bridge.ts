@@ -11,16 +11,16 @@ import { createMobileWindow, installAndroidInsets } from './window'
 import type { MobilePlaybackService } from './playback'
 import { createMobileUpdater } from './updates'
 import { mobileUserStore } from './user-store'
-import { restoreFavoriteListings } from '../shared/user-state'
+import { restoreFavoriteListings, savedListing } from '../shared/user-state'
 import { mobileHistorySync } from './lan-history'
 import { playbackMetrics } from '../shared/playback-metrics'
 
 export async function installMobileBridge(): Promise<PandaBridge> {
   const cfg = await loadNativeConfig()
   if (cfg.platform === 'android') installAndroidInsets()
-  const { user, listing } = mobileUserStore()
+  const user = mobileUserStore()
   const findCredits: FindCredits = (query, signal) => withPlayback(playback => playback.findCredits(query, signal))
-  const douban = new MobileDoubanService(listing, findCredits)
+  const douban = new MobileDoubanService(async id => savedListing(await user.get(), id), findCredits)
   void restoreFavoriteListings(user, id => douban.cachedListing(id)).catch(() => console.info('[metadata] Could not restore favorites'))
   let routesFlight: Promise<CustomRoutes> | undefined
   let drpyFlight: Promise<DrpyRoutes> | undefined
@@ -72,14 +72,8 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   }
 
   const bridge: PandaBridge = {
-    live: {
-      get: async () => (await import('./live')).mobileLive.get(),
-      input: async id => (await import('./live')).mobileLive.input(id),
-      change: async action => (await import('./live')).mobileLive.change(action),
-      tune: async (source, channel, line, start) => (await import('./live')).mobileLive.tune(source, channel, line, start),
-    },
     cast: mobileCast(cfg),
-    routes: cfg.platform === 'android' ? {
+    routes: {
       get: () => withRoutes(routes => routes.get()),
       config: id => withRoutes(routes => routes.config(id)),
       builtInSources: () => withPlayback(playback => playback.builtInSources()),
@@ -88,18 +82,14 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       setEnabled: (id, enabled) => withRoutes(routes => routes.setEnabled(id, enabled)),
       selectChild: (id, childUrl) => withRoutes(routes => routes.selectChild(id, childUrl)),
       remove: id => withRoutes(routes => routes.remove(id)),
+      ...(cfg.platform === 'android' ? {
         plugins: (id: string) => withRoutes(routes => routes.plugins(id)),
         approvePlugin: (id: string, review: Parameters<CustomRoutes['approvePlugin']>[1]) => withRoutes(routes => routes.approvePlugin(id, review)),
         cloudDrives: (id: string) => withRoutes(routes => routes.cloudDrives(id)),
         loginCloudDrive: (id: string, provider: Parameters<CustomRoutes['loginCloudDrive']>[1]) => withRoutes(routes => routes.loginCloudDrive(id, provider)),
         saveCloudDrive: (id: string, provider: Parameters<CustomRoutes['saveCloudDrive']>[1], credential: string) => withRoutes(routes => routes.saveCloudDrive(id, provider, credential)),
         logoutCloudDrive: (id: string, provider: Parameters<CustomRoutes['logoutCloudDrive']>[1]) => withRoutes(routes => routes.logoutCloudDrive(id, provider)),
-    } : {
-      get: () => withRoutes(routes => routes.get()),
-      builtInSources: () => withPlayback(playback => playback.builtInSources()),
-      setEnabled: (id, enabled) => id === null
-        ? withRoutes(routes => routes.setEnabled(null, enabled))
-        : Promise.reject(new Error(extra.customRouteUnsupportedDevice)),
+      } : {}),
     },
     drpy: {
       get: () => withDrpy(drpy => drpy.get()),
@@ -195,7 +185,6 @@ export async function installMobileBridge(): Promise<PandaBridge> {
     user,
     window: {
       ...createMobileWindow(cfg.platform, payload => nativeAction('fullscreen', payload)),
-      tablet: cfg.platform === 'android' && cfg.tablet === true,
       rotatePlayerInPage: cfg.platform === 'android' && cfg.rotatePlayerInPage === true,
       animatePlayerRotation: cfg.platform === 'android' && cfg.animatePlayerRotation === true,
     },

@@ -367,3 +367,22 @@ test('rejects Android JAR TVBox routes on clients without JAR support while keep
   await expect(upgradedApple.setEnabled(legacyRoute!.id, true)).rejects.toThrow(extra.customRouteJarUnsupportedApple)
   expect((await upgradedApple.pool()).sources).toEqual([])
 })
+
+test('adapts the iOS TVBox subset: JSON CMS and JS sites import, JAR/XML skipped, lives resolved', () => {
+  const parsed = parseRoute(JSON.stringify({
+    spider: './jar/spider.jar;md5;abc',
+    lives: [{ name: '直播', url: './live.m3u' }],
+    sites: [
+      { key: 'cms', name: 'CMS', type: 1, api: 'https://cms.example.org/api.php/provide/vod/' },
+      { key: 'js', name: 'JS', type: 3, api: './js/site.js' },
+      { key: 'jar', name: 'JAR', type: 3, api: 'csp_Example' },
+      { key: 'xml', name: 'XML', type: 0, api: 'https://xml.example.org/vod' },
+    ],
+  }), 'ios-route', 'https://config.example.org/box/jsm.json', { jarUnsupportedMessage: 'jar unsupported', skipXmlSites: true })
+  expect(parsed.sources.map(source => [source.custom.type, source.api])).toEqual([
+    [1, 'https://cms.example.org/api.php/provide/vod/'],
+    [3, 'https://config.example.org/box/js/site.js'],
+  ])
+  expect(parsed.skipped).toBe(2)
+  expect(parsed.lives).toEqual([{ name: '直播', url: 'https://config.example.org/box/live.m3u' }])
+})

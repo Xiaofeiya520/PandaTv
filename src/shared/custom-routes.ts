@@ -18,6 +18,7 @@ export interface CustomSource extends PlaySource {
 export type CustomParse = { type: 0 | 1 | 2 | 3; url: string; headers: Record<string, string>; name?: string; ext?: Record<string, unknown> }
 
 export type RouteChild = { name: string; url: string }
+export type RouteLive = { name: string; url: string }
 export interface CustomRoute {
   id: string
   name: string
@@ -28,8 +29,12 @@ export interface CustomRoute {
   childUrl?: string
   sources: CustomSource[]
   childSources: CustomSource[]
+  /** TVBox lives entries (m3u/txt), resolved against the config address. Listed in route detail. */
+  lives?: RouteLive[]
+  /** Sites skipped at import because this client cannot run them (JAR spiders, XML CMS). */
+  skipped?: number
 }
-type RouteSummary = Pick<CustomRoute, 'id' | 'name' | 'enabled' | 'children' | 'childUrl'>
+type RouteSummary = Pick<CustomRoute, 'id' | 'name' | 'enabled' | 'children' | 'childUrl' | 'lives' | 'skipped'> & { sourceCount: number }
 export interface CustomRoutesSnapshot {
   builtInEnabled: boolean
   routes: RouteSummary[]
@@ -156,11 +161,13 @@ function siteSource(site: Record<string, unknown>, scope: string, base: string |
 export interface CustomRoutesOptions {
   /** When set, Android JAR/DEX TVBox spider sites are rejected with this message on clients without a JAR runtime. */
   jarUnsupportedMessage?: string
+  /** Skip type-0 XML CMS sites (counted in skipped) on clients that only adapt the JSON/JS subset. */
+  skipXmlSites?: boolean
   /** Desktop and Apple clients expose only third-party source toggles, never TVBox route import. */
   customRoutesUnsupportedMessage?: string
 }
 
-interface ParsedRoute { name: string; children: RouteChild[]; sources: CustomSource[] }
+interface ParsedRoute { name: string; children: RouteChild[]; sources: CustomSource[]; lives: RouteLive[]; skipped: number }
 interface ParsedRouteInternal extends ParsedRoute { hasJarSites: boolean }
 
 function isJarSiteRow(row: Record<string, unknown>): boolean {
@@ -190,8 +197,19 @@ function parseRouteInternal(input: string, scope: string, base?: string, options
       if (children.length >= MAX_CHILDREN) break
     } catch { /* A malformed sub-repository does not hide the others. */ }
   }
+  const lives: RouteLive[] = []
+  for (const value of entries(root.lives)) {
+    const live = configRow(value)
+    try {
+      const url = routeUrl(text(live.url), base)
+      if (lives.some(row => row.url === url.href)) continue
+      lives.push({ name: (text(live.name) || url.hostname).slice(0, 80), url: url.href })
+      if (lives.length >= MAX_CHILDREN) break
+    } catch { /* A malformed live entry does not hide the others. */ }
+  }
   const sources = [] as CustomSource[]
   let hasJarSites = false
+  let skipped = 0
   for (const value of sites) {
     if (sources.length >= MAX_SITES) break
     const row = configRow(value)
@@ -199,25 +217,26 @@ function parseRouteInternal(input: string, scope: string, base?: string, options
     if ((!searchable && !/PanConfig/i.test(text(row.api))) || !text(row.api)) continue
     if (isJarSiteRow(row)) {
       hasJarSites = true
-      if (options?.jarUnsupportedMessage) continue
+      if (options?.jarUnsupportedMessage) { skipped++; continue }
     }
+    if (options?.skipXmlSites && Number(row.type ?? 3) === 0) { skipped++; continue }
     try {
       const source = siteSource(row, scope, base, MAX_SITES - sources.length, parses, root)
       if (source.custom.type !== 3 && isNonVodCms(new URL(source.api))) continue
       if (!sources.some(item => item.key === source.key)) sources.push(source)
     } catch { /* Ignore unsupported sites in a mixed configuration. */ }
   }
-  if (!sources.length && !children.length) {
+  if (!sources.length && !children.length && !lives.length) {
     if (hasJarSites && options?.jarUnsupportedMessage) throw new Error(options.jarUnsupportedMessage)
     const repository = ['sites', 'urls', 'storeHouse', 'lives', 'parses', 'spider'].some(field => field in root)
     throw new Error(repository ? extra.customRouteUnsupported : extra.customRouteFormat)
   }
-  return { name: text(root.name).slice(0, 80), children, sources, hasJarSites }
+  return { name: text(root.name).slice(0, 80), children, sources, lives, skipped, hasJarSites }
 }
 
 export function parseRoute(input: string, scope: string, base?: string, options?: CustomRoutesOptions): ParsedRoute {
-  const { name, children, sources } = parseRouteInternal(input, scope, base, options)
-  return { name, children, sources }
+  const { name, children, sources, lives, skipped } = parseRouteInternal(input, scope, base, options)
+  return { name, children, sources, lives, skipped }
 }
 
 export interface DrpySiteSource {
@@ -395,7 +414,7 @@ async function readConfig(address: URL, scope: string, read: RouteRead, options?
       else unusableCatalogue = true
       return undefined
     }
-    return { name: '', children: [], sources: [source] }
+    return { name: '', children: [], sources: [source], lives: [], skipped: 0 }
   }
 
   const first = await read(address).catch(() => undefined)
@@ -409,10 +428,10 @@ async function readConfig(address: URL, scope: string, read: RouteRead, options?
     }
     if (repository) {
       const sources = await checkSites(repository.sources, read)
-      if (!sources.length && !repository.children.length) {
+      if (!sources.length && !repository.children.length && !repository.lives.length) {
         throw new Error(repository.hasJarSites && options?.jarUnsupportedMessage ? options.jarUnsupportedMessage : extra.customRouteUnsupported)
       }
-      return { name: repository.name, children: repository.children, sources }
+      return { name: repository.name, children: repository.children, sources, lives: repository.lives, skipped: repository.skipped }
     }
     const direct = await identify(first.text, first.url)
     if (direct) return direct
@@ -530,11 +549,17 @@ function restore(input: string | null): SavedRoutes {
     if (!Array.isArray(savedChild) || savedChild.length > MAX_SITES || (savedChild.length && !childUrl)) throw new Error(extra.customRouteRead)
     const sources = oldChild ? [] : row.sources.map((value, index) => restoreSource(value, id, index))
     const childSources = savedChild.map((value, index) => restoreSource(value, childUrl!, index))
+    const lives = entries(row.lives).flatMap(value => {
+      const live = configRow(value)
+      try { const url = routeUrl(text(live.url)); return [{ name: (text(live.name) || url.hostname).slice(0, 80), url: url.href }] }
+      catch { return [] }
+    }).slice(0, MAX_CHILDREN)
+    const skipped = typeof row.skipped === 'number' && Number.isInteger(row.skipped) && row.skipped > 0 ? row.skipped : undefined
     const hasSources = sources.length > 0 || childSources.length > 0
-    if (!children.length && !hasSources) throw new Error(extra.customRouteRead)
-    if (!legacy && (typeof row.enabled !== 'boolean' || (row.enabled && !hasSources))) throw new Error(extra.customRouteRead)
+    if (!children.length && !hasSources && !lives.length) throw new Error(extra.customRouteRead)
+    if (!legacy && (typeof row.enabled !== 'boolean' || (row.enabled && !hasSources && !lives.length))) throw new Error(extra.customRouteRead)
     const enabled = legacy ? row.id === raw.activeId && hasSources : row.enabled === true
-    return { id, name: text(row.name).slice(0, MAX_ROUTE_NAME), url, configText, children, childUrl, sources, childSources, enabled }
+    return { id, name: text(row.name).slice(0, MAX_ROUTE_NAME), url, configText, children, childUrl, sources, childSources, enabled, ...(lives.length ? { lives } : {}), ...(skipped ? { skipped } : {}) }
   })
   return { builtInEnabled: legacy ? !routes.some(route => route.enabled) : builtInEnabled === true, routes }
 }
@@ -734,14 +759,16 @@ export class CustomRoutes implements Omit<CustomRoutesApi, 'builtInSources'> {
       if (!addresses.length) {
         const pasted = parseRouteInternal(await decodeTvBoxHex(value), id, undefined, options)
         const sources = await checkSites(pasted.sources, read)
-        if (!sources.length && !pasted.children.length) {
+        if (!sources.length && !pasted.children.length && !pasted.lives.length) {
           throw new Error(pasted.hasJarSites && options.jarUnsupportedMessage ? options.jarUnsupportedMessage : extra.customRouteUnsupported)
         }
-        parsed.push({ name: pasted.name, children: pasted.children, sources })
+        parsed.push({ name: pasted.name, children: pasted.children, sources, lives: pasted.lives, skipped: pasted.skipped })
       }
       const children = [...new Map(parsed.flatMap(part => part.children).map(child => [child.url, child])).values()].slice(0, MAX_CHILDREN)
       const sources = mergeSources(parsed.map(part => part.sources))
-      if (!sources.length && !children.length) throw new Error(extra.customRouteUnsupported)
+      const lives = [...new Map(parsed.flatMap(part => part.lives).map(live => [live.url, live])).values()].slice(0, MAX_CHILDREN)
+      const skipped = parsed.reduce((total, part) => total + part.skipped, 0)
+      if (!sources.length && !children.length && !lives.length) throw new Error(extra.customRouteUnsupported)
       let next: CustomRoute = {
         id,
         name: name.trim() || parsed.find(part => part.name)?.name || previous?.name || addresses[0]?.address.hostname || extra.customRouteImported,
@@ -751,6 +778,8 @@ export class CustomRoutes implements Omit<CustomRoutesApi, 'builtInSources'> {
         children,
         sources,
         childSources: [],
+        ...(lives.length ? { lives } : {}),
+        ...(skipped ? { skipped } : {}),
       }
       const selected = next.children.find(child => child.url === previous?.childUrl)
       if (selected) next = await this.loadChild(next, selected.url, read)
@@ -855,8 +884,10 @@ export class CustomRoutes implements Omit<CustomRoutesApi, 'builtInSources'> {
   private async loadChild(route: CustomRoute, childUrl: string, read: RouteRead): Promise<CustomRoute> {
     const loaded = await readConfig(routeUrl(childUrl), childUrl, read, this.options)
     const childSources = loaded.sources
-    if (!childSources.length) throw new Error(extra.customRouteUnsupported)
-    return { ...route, childUrl, childSources }
+    if (!childSources.length && !loaded.lives.length) throw new Error(extra.customRouteUnsupported)
+    const lives = [...new Map([...(route.lives ?? []), ...loaded.lives].map(live => [live.url, live])).values()].slice(0, MAX_CHILDREN)
+    const skipped = (route.skipped ?? 0) + loaded.skipped
+    return { ...route, childUrl, childSources, ...(lives.length ? { lives } : {}), ...(skipped ? { skipped } : {}) }
   }
 
   private change(update: (state: SavedRoutes) => Promise<SavedRoutes>): Promise<CustomRoutesSnapshot> {
@@ -877,8 +908,12 @@ export class CustomRoutes implements Omit<CustomRoutesApi, 'builtInSources'> {
   }
 
   private snapshot(state: SavedRoutes): CustomRoutesSnapshot {
-    return { builtInEnabled: state.builtInEnabled, routes: this.unsupported() ? [] : state.routes.map(({ id, name, enabled, childUrl, children }) => ({
-      id, name, enabled, childUrl, children: children.map(child => ({ ...child })),
+    return { builtInEnabled: state.builtInEnabled, routes: this.unsupported() ? [] : state.routes.map(route => ({
+      id: route.id, name: route.name, enabled: route.enabled, childUrl: route.childUrl,
+      children: route.children.map(child => ({ ...child })),
+      sourceCount: mergeSources([route.sources, route.childSources]).length,
+      ...(route.lives?.length ? { lives: route.lives.map(live => ({ ...live })) } : {}),
+      ...(route.skipped ? { skipped: route.skipped } : {}),
     })) }
   }
 }

@@ -223,6 +223,16 @@ export const RouteSettings = memo(function RouteSettings() {
             </div>}
             {view.kind === 'detail' && selected && <div className="route-settings__form">
               <h3 className="route-settings__name">{selected.name}</h3>
+              <p className="setrow__value">{fmt(extra.customRouteSites, { count: selected.sourceCount })}</p>
+              {Boolean(selected.skipped) && <p className="setrow__value">{fmt(extra.customRouteSkipped, { count: selected.skipped! })}</p>}
+              {Boolean(selected.lives?.length) && <section className="drpy-detail__section">
+                <span className="drpy-detail__label">{extra.customRouteLives}</span>
+                {selected.lives!.map(live => <div className="setrow drpy-site" key={live.url}>
+                  <span className="setrow__label route-settings__name">{live.name}
+                    <span className="setrow__value cloud-drives__status">{live.url}</span>
+                  </span>
+                </div>)}
+              </section>}
               {config.loading && <Spinner />}
               {Boolean(config.error) && <ErrorState error={config.error} retry={config.reload} />}
               {!config.loading && config.data !== undefined && <label>{extra.customRouteConfig}
@@ -634,6 +644,20 @@ function RouteForm({ action, initialName = '', initialInput = '', busy, feedback
 }) {
   const [name, setName] = useState(initialName)
   const [input, setInput] = useState(initialInput)
+  const [problem, setProblem] = useState('')
+  const fileInput = useRef<HTMLInputElement>(null)
+  const choose = (file: File | undefined) => {
+    if (!file) return
+    if (!/\.(json|txt)$/i.test(file.name) || file.size > MAX_ROUTE_BYTES) { setProblem(extra.customRouteJsonFileType); return }
+    const reader = new FileReader()
+    reader.onload = () => {
+      setInput(String(reader.result ?? ''))
+      setName(current => current || file.name.replace(/\.(json|txt)$/i, '').slice(0, MAX_ROUTE_NAME))
+      setProblem('')
+    }
+    reader.onerror = reader.onabort = () => setProblem(extra.customRouteJsonFileType)
+    reader.readAsText(file)
+  }
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (input.trim() && !busy) save(name, input)
@@ -642,6 +666,12 @@ function RouteForm({ action, initialName = '', initialInput = '', busy, feedback
     <label>{extra.customRouteName}
       <input className="route-settings__input" placeholder={extra.optional} value={name} onChange={event => setName(event.target.value)} maxLength={MAX_ROUTE_NAME} disabled={busy} />
     </label>
+    {!initialInput && <>
+      <button type="button" className="btn" disabled={busy} onClick={() => fileInput.current?.click()}>{extra.customRouteUploadJson}</button>
+      <input ref={fileInput} type="file" accept=".json,.txt,application/json,text/plain" hidden disabled={busy}
+        onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; choose(file) }} />
+    </>}
+    {problem && <p className="route-settings__feedback route-settings__feedback--error" role="alert">{problem}</p>}
     <label>{extra.customRouteConfig}
       <textarea className="route-settings__input" value={input} onChange={event => setInput(event.target.value)}
         placeholder={extra.customRouteConfigHint} maxLength={MAX_ROUTE_BYTES} autoCapitalize="off" autoCorrect="off" spellCheck={false}

@@ -26,8 +26,10 @@ export function mobileCustomRoutes(platform: MobilePlatform = getNativeConfigSyn
   const key = 'custom-routes'
   const spiders = mobileSpiders()
   const jarUnsupportedMessage = platform === 'ios' || platform === 'ipados' ? extra.customRouteJarUnsupportedApple : undefined
+  // iOS/iPadOS adapt the runnable TVBox subset: type-1 JSON CMS and type-3 JS sites.
+  // JAR spiders and type-0 XML CMS sites are skipped at import and counted for the UI.
   return new CustomRoutes({ read: () => storageRead(key), write: value => storageWrite(key, value) }, readRoute, spiders, {
     jarUnsupportedMessage,
-    ...(platform === 'android' ? {} : { customRoutesUnsupportedMessage: extra.customRouteUnsupportedDevice }),
+    ...(platform === 'android' ? {} : { skipXmlSites: true }),
   })
 }
