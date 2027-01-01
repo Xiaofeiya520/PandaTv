@@ -8,7 +8,7 @@ import drpyRules from '../resources/drpy/official-routes.json'
 type Source = 'a' | 'b' | 'c'
 type Behaviour = 'normal' | 'json' | 'empty' | 'offline'
 export type NetworkCall = { host: string; path: string; q?: string; start?: string; range?: string; status: number; hlsSkip?: string }
-const installer = Buffer.from('Panda update download fixture\n')
+const defaultInstaller = Buffer.from('Panda update download fixture\n')
 const installerVersion = '9.9.0'
 const installerNames = [
   `Panda-${installerVersion}-Setup.exe`,
@@ -43,13 +43,15 @@ export async function qualityNetwork() {
   if (!statSync(join(media, '720/playback.mp4')).isFile()) throw new Error('Run scripts/generate-fixture-hls.py before fixture E2E')
   const calls: NetworkCall[] = []
   const state = {
+    updateBody: undefined as Buffer | undefined,
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
-    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false,
-    episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0, damagedSegments: [] as string[],
+    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false, masterWithAudio: false,
+    episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0,
+    damagedSegment: undefined as { file: string; persistent: boolean; source?: Source; hits: number } | undefined,
     drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false, taggedTvDetail: false, iptvErrorPage: false,
   }
   const held = new Set<() => void>()
-  let segmentsAfterFirst: Promise<void> | undefined
+  let segmentsAfterFirst: { source?: string; ready: Promise<void> } | undefined
   const probeGates = new Map<string, Promise<void>>()
   const catalogueGates = new Map<Source, Promise<void>>()
   const json = (res: ServerResponse, value: unknown, status = 200) => { const body = Buffer.from(JSON.stringify(value)); res.writeHead(status, { 'content-type': 'application/json', 'content-length': body.length }); res.end(body) }
@@ -67,9 +69,17 @@ export async function qualityNetwork() {
       json(res, { ...drpyRules, version: drpyRules.version + 1 })
       return
     }
+    if (host === 'www.ikanpp.com' && url.pathname === '/search') {
+      record.status = 403
+      res.writeHead(403, { 'content-type': 'text/html' })
+      res.end('<html>Forbidden</html>')
+      return
+    }
     if (host === 'api.github.com' && url.pathname === '/repos/7788dev/PandaTv/releases') {
+      const installer = state.updateBody ?? defaultInstaller
       const digest = `sha256:${createHash('sha256').update(installer).digest('hex')}`
-      json(res, [{ draft: false, prerelease: false, tag_name: `v${installerVersion}`, assets: [
+      json(res, [{ draft: false, prerelease: false, tag_name: `v${installerVersion}`,
+        body: state.updateBody ? '优化播放流畅度，支持自动选择下载线路和断点续传。' : undefined, assets: [
         { name: 'Panda-TV-8.0.0.apk', state: 'uploaded', size: 100 },
         ...installerNames.map(name => ({
           name,
@@ -82,8 +92,24 @@ export async function qualityNetwork() {
       return
     }
     if (host === 'gh-proxy.com' && installerUrls.has(url.pathname.slice(1))) {
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': installer.length })
-      res.end(installer)
+      if (!state.updateBody) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': defaultInstaller.length })
+        res.end(defaultInstaller)
+        return
+      }
+      const data = state.updateBody
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')
+      const start = range ? Number(range[1]) : 0
+      const end = range?.[2] ? Number(range[2]) : data.length - 1
+      res.writeHead(range ? 206 : 200, {
+        'content-length': end - start + 1, 'content-type': 'application/octet-stream',
+        ...(range ? { 'content-range': `bytes ${start}-${end}/${data.length}` } : {}),
+      })
+      for (let pos = start; pos <= end && !res.destroyed; pos += 262144) {
+        res.write(data.subarray(pos, Math.min(end + 1, pos + 262144)))
+        await new Promise(resolve => setTimeout(resolve, 65))
+      }
+      res.end()
       return
     }
     if (host === 'pbaccess.video.qq.com') {
@@ -247,7 +273,11 @@ export async function qualityNetwork() {
       }
       if (/episode-\d+\.m3u8$/.test(url.pathname)) {
         const body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
-        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(body); return
+        // Declaring the multiplexed audio group keeps the master in the real proxy.
+        const playlist = state.masterWithAudio ? body
+          .replace('#EXTM3U', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mix",NAME="Main",DEFAULT=YES,AUTOSELECT=YES')
+          .replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="mix",') : body
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(playlist); return
       }
       const relative = url.pathname.endsWith('.mp4') ? `${quality}/playback.mp4` : url.pathname.replace(/^\//, '')
       // These sources pass the 16 KiB file-head probe, but the decoder receives nothing it
@@ -260,7 +290,7 @@ export async function qualityNetwork() {
         return
       }
       if (/segment-(?!000)\d+\.ts$/.test(relative)) {
-        if (segmentsAfterFirst) await segmentsAfterFirst
+        if (segmentsAfterFirst && (!segmentsAfterFirst.source || segmentsAfterFirst.source === source)) await segmentsAfterFirst.ready
         if (state.segmentDelayMs) await new Promise(resolve => setTimeout(resolve, state.segmentDelayMs))
         if (res.destroyed) return
       }
@@ -268,12 +298,17 @@ export async function qualityNetwork() {
       if (!file.startsWith(media + '\\') && !file.startsWith(media + '/')) throw new Error('Invalid media fixture path')
       let body: Buffer
       try { body = readFileSync(file) } catch { record.status = 404; json(res, { error: 'Missing transport fixture' }, 404); return }
-      if (state.damagedSegments.length && relative.endsWith('/' + state.damagedSegments[0])) {
+      const damage = state.damagedSegment
+      // A decoder reset can fetch a fragment more than once. Keep a persistent
+      // fault on the original line without corrupting the replacement stream.
+      if (damage && relative.endsWith('/' + damage.file) &&
+          (!damage.hits || (damage.persistent && damage.source === source))) {
         // Keep the TS container readable but make the first keyframe undecodable.
         const keyframe = body.indexOf(Buffer.from([0, 0, 1, 0x65]))
         if (keyframe < 0) throw new Error('Missing fixture keyframe')
         body.fill(0xff, keyframe + 4, keyframe + 12)
-        state.damagedSegments.shift()
+        damage.source = source
+        damage.hits++
       }
       if (relative.endsWith('.m3u8')) {
         if (state.chapters) body = Buffer.from(body.toString().replace('#EXTINF:', [
@@ -367,9 +402,9 @@ export async function qualityNetwork() {
       probeGates.set(source, new Promise<void>(resolve => { release = resolve }))
       return () => { probeGates.delete(source); release() }
     },
-    holdSegmentsAfterFirst: () => {
+    holdSegmentsAfterFirst: (source?: string) => {
       let release!: () => void
-      segmentsAfterFirst = new Promise<void>(resolve => { release = resolve })
+      segmentsAfterFirst = { source, ready: new Promise<void>(resolve => { release = resolve }) }
       return () => { segmentsAfterFirst = undefined; release() }
     },
     releasePlayback: () => { state.holdPlayback = false; for (const release of [...held]) release() },

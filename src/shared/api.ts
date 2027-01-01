@@ -47,8 +47,14 @@ export type StateAction =
   | { type: 'search:add'; query: string }
   | { type: 'search:clear' }
   | { type: 'settings'; patch: Partial<Settings> }
-export type UpdateResult = { status: 'current' | 'available'; version: string; canOpenReleases?: boolean; canDownload?: boolean } | { status: 'unpublished' }
-export type UpdateDownloadProgress = { transferred: number; total: number }
+export type UpdateResult = { status: 'current' | 'available'; version: string; canOpenReleases?: boolean; canDownload?: boolean; size?: number; notes?: string; url?: string; external?: boolean } | { status: 'unpublished' }
+export type UpdateDownloadProgress = {
+  transferred: number
+  total: number
+  phase?: 'probing' | 'downloading' | 'switching' | 'verifying'
+  route?: number
+  bytesPerSecond?: number
+}
 export type AppNotice = { code: string; message: string }
 export type LibraryFailure = { id: string; code: string }
 export type LibraryPage = Page<MediaItem> & { failures: LibraryFailure[]; pending: string[] }
@@ -97,7 +103,7 @@ export interface PandaBridge {
     acceptSwitch(id: string, episode: number, selectionId: number, episodeKey?: string): Promise<boolean>
     confirmPlayback(id: string, episode: number, lineKey: string, episodeKey?: string): Promise<void>
     /** Layered time alignment for a source switch. The renderer supplies frame scores, never thresholds. */
-    align(input: AlignInput): Promise<AlignmentResult>
+    align(input: AlignInput, attempt?: 'probe' | 'manual'): Promise<AlignmentResult>
     /** The episode from the one source the viewer picked. */
     playbackFrom(id: string, episode: number, source: string, quality?: Quality): Promise<Playback>
     /** A home feed read after the one `home()` answered with, when it differs. */
@@ -138,7 +144,8 @@ export interface PandaBridge {
     platform: AppPlatform
     info(): Promise<{ version: string; platform: AppPlatform; arch: string }>
     checkUpdate(): Promise<UpdateResult>
-    downloadUpdate(): Promise<boolean>
+    downloadUpdate(route?: number): Promise<boolean>
+    stopUpdate(discard: boolean): Promise<void>
     installUpdate(): Promise<void>
     onUpdateProgress(listener: (progress: UpdateDownloadProgress) => void): () => void
     openReleases(): Promise<void>

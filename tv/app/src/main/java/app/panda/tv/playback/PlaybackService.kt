@@ -785,6 +785,7 @@ class PlaybackService(
     private val customRoutes: CustomRouteResolver? = null,
     private val weakSearchGraceMs: Long = 2_500L,
     private val loadSuggestionRules: suspend () -> SourceRules = loadDefaultRules,
+    private val catalogueDeadlineMs: Long = 25_000L,
     private val onFailureLog: (String, String, Long) -> Unit = { _, _, _ -> },
 ) {
     private data class CandidateSearch(
@@ -829,6 +830,16 @@ class PlaybackService(
         val first = CompletableDeferred<CandidateSearch>()
         val complete = CompletableDeferred<CandidateSearch>()
 
+        // Previews contain only the preferred route at the end of its grace period.
+        // Keep each search's full collection available until the shared deadline.
+        val builtInResults = ArrayList<Candidate>()
+        val customResults = ArrayList<Candidate>()
+        @Volatile var routeOrder: List<String?>? = null
+
+        fun receivedCandidates(): List<Candidate> = synchronized(builtInResults) { builtInResults.toList() } +
+            synchronized(customResults) { customResults.toList() }
+
+        @Volatile var drpyError: String? = null
         @Volatile var reused = false
             private set
 
@@ -1763,7 +1774,8 @@ class PlaybackService(
         val (healthy, cooled) = allAttempts.filter {
             it.candidateId !in excluded && it.candidateId !in tried
         }.partition(::eligible)
-        val groups = listOf(healthy, if (userRetry || recovering) cooled else cooled.filter { it.drpy })
+        val continuationFailed = sameLine.any { it in failed }
+        val groups = listOf(healthy, if (userRetry || recovering || continuationFailed) cooled else cooled.filter { it.drpy })
         for (group in groups.flatMap(::inRouteOrder)) {
             tryGroup(group)?.let { return it }
         }
@@ -2147,18 +2159,32 @@ class PlaybackService(
         }
         if (start) searchScope.launch {
             try {
-                val result = searchCandidates(item, hints, lookup, preview = { items ->
-                    lookup.preview.complete(CandidateSearch(items, pending = true, version = version))
-                }) { early ->
-                    val head = CandidateSearch(early, pending = true, version = version)
-                    lookup.first.complete(head)
-                    lookup.preview.complete(head)
-                }.copy(version = version)
+                // The per-site clocks do not cover loading the configuration or
+                // queuing for a permit. Bound the shared lookup, not each reader.
+                val query = searchScope.async {
+                    searchCandidates(item, hints, lookup, preview = { items ->
+                        lookup.preview.complete(CandidateSearch(items, pending = true, version = version))
+                    }) { early ->
+                        val head = CandidateSearch(early, pending = true, version = version)
+                        lookup.first.complete(head)
+                        lookup.preview.complete(head)
+                    }
+                }
+                val finished = try {
+                    withTimeoutOrNull(catalogueDeadlineMs) { query.await() }
+                } finally {
+                    query.cancel()
+                }
+                val result = (finished ?: run {
+                    val fallback = rankCandidates(lookup.receivedCandidates(), lookup.routeOrder)
+                    if (fallback.isEmpty()) throw IllegalStateException(lookup.drpyError ?: Copy.Extra.TIMEOUT)
+                    CandidateSearch(fallback)
+                }).copy(version = version)
                 synchronized(lock) {
                     if (routeVersion == version) {
                         if (cache.size >= 128 && key !in cache) cache.remove(cache.keys.first())
                         val lifetime = when {
-                            result.defaultRulesError != null -> 5_000L
+                            finished == null || result.defaultRulesError != null -> 5_000L
                             result.items.isEmpty() || lookup.reused -> 20_000L
                             else -> CATALOGUE_MS
                         }
@@ -2285,6 +2311,7 @@ class PlaybackService(
     ): CandidateSearch {
         val resolver = customRoutes
         val order = resolver?.enabledRouteOrder()
+        lookup.routeOrder = order
         if (order?.isEmpty() == true) throw IllegalStateException(Copy.Extra.NO_ENABLED_ROUTES)
         val useDefault = if (order != null) null in order else resolver?.usesBuiltInRoutes() != false
         val useCustom = if (order != null) order.any { it != null } else resolver?.hasActiveRoute() == true
@@ -2354,16 +2381,17 @@ class PlaybackService(
             }
             val results = listOf(builtIn.await(), custom.await())
             currentCoroutineContext().ensureActive()
-            val customError = results[1].exceptionOrNull()
-            if (results.all { it.isFailure }) {
-                if (customError?.message == Copy.Extra.PLUGIN_APPROVAL_REQUIRED) throw customError
-                throw results.first().exceptionOrNull()!!
-            }
             val items = rankCandidates(results.flatMap { it.getOrDefault(emptyList()) }, order)
-            if (items.isEmpty() && customError?.message == Copy.Extra.PLUGIN_APPROVAL_REQUIRED) throw customError
-            val error = results.first().exceptionOrNull() as? DefaultSourcesUnavailable
-            if (error != null && items.isEmpty()) throw error
-            CandidateSearch(items, error)
+            val defaultError = results[0].exceptionOrNull()
+            if (items.isEmpty()) {
+                val customError = results[1].exceptionOrNull()
+                when (customError?.message) {
+                    Copy.Extra.PLUGIN_APPROVAL_REQUIRED, Copy.Extra.DRPY_ACCESS_DENIED,
+                    Copy.Extra.DRPY_MISSING_DETAIL -> throw customError
+                }
+                if (defaultError != null && (customError != null || defaultError is DefaultSourcesUnavailable)) throw defaultError
+            }
+            CandidateSearch(items, defaultError as? DefaultSourcesUnavailable)
         }
     }
 
@@ -2392,7 +2420,14 @@ class PlaybackService(
             text.contains("csp_bili")
     }
 
-    private fun TvBoxSite.catalogueKey(): String = crawlerKey.ifBlank { key.substringAfter(':') }
+    // A resolver may supply an already scoped key as the default crawler key.
+    // Random route digits (notably "115") say nothing about the site's provider.
+    private val routeUuidPrefix = Regex("(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:")
+    private fun TvBoxSite.catalogueKey(): String = when {
+        crawlerKey.isBlank() -> key.substringAfter(':')
+        crawlerKey == key -> key.replaceFirst(routeUuidPrefix, "")
+        else -> crawlerKey
+    }
 
     private fun isCloudDriveTvBoxSite(site: TvBoxSite): Boolean =
         CloudDriveRules.cloudOnlySource(site.catalogueKey(), site.name, site.api)
@@ -2451,8 +2486,7 @@ class PlaybackService(
 
         val terms = PlaybackMatchers.workTerms(item.title, hints.aliases ?: emptyList())
         val headReady = CompletableDeferred<List<Candidate>?>()
-        val headLock = Any()
-        val got = ArrayList<Candidate>()
+        val got = lookup.customResults
         var graceJob: kotlinx.coroutines.Job? = null
         var weakGraceJob: kotlinx.coroutines.Job? = null
         var remaining = sites.size
@@ -2608,6 +2642,13 @@ class PlaybackService(
                 if (t is CancellationException && t !is TimeoutCancellationException) throw t
                 val needsApproval = t.message == Copy.Extra.PLUGIN_APPROVAL_REQUIRED
                 synchronized(lock) {
+                    if (site.api == BUNDLED_DRPY_JS_API) {
+                        val message = t.message.orEmpty()
+                        if ("站点请求失败（HTTP 403）" in message) lookup.drpyError = Copy.Extra.DRPY_ACCESS_DENIED
+                        else if (lookup.drpyError == null && "drpy 二级没有返回影片信息" in message) {
+                            lookup.drpyError = Copy.Extra.DRPY_MISSING_DETAIL
+                        }
+                    }
                     failedCount++
                     if (needsApproval) {
                         approvalErrors++
@@ -2671,7 +2712,7 @@ class PlaybackService(
                 var completeWith: List<Candidate>? = null
                 val siteRouteId = routeIdOf("tvbox:${site.key}")
                 val emptyRoute: Boolean
-                synchronized(headLock) {
+                synchronized(got) {
                     remaining--
                     remainingByRoute[siteRouteId] = ((remainingByRoute[siteRouteId] ?: 1) - 1).coerceAtLeast(0)
                     val value = res.getOrNull()
@@ -2704,7 +2745,7 @@ class PlaybackService(
                                     if (graceJob == null) {
                                         graceJob = launch {
                                             delay(searchGraceMs)
-                                            val snap = synchronized(headLock) {
+                                            val snap = synchronized(got) {
                                                 if (!isActive || headReady.isCompleted || remaining == 0) return@synchronized null
                                                 if (graceJob === coroutineContext[Job]) graceJob = null
                                                 earlySnapshotLocked()
@@ -2716,7 +2757,7 @@ class PlaybackService(
                                     val waitMs = max(searchGraceMs, weakSearchGraceMs)
                                     weakGraceJob = launch {
                                         delay(waitMs)
-                                        val snap = synchronized(headLock) {
+                                        val snap = synchronized(got) {
                                             if (!isActive || headReady.isCompleted || remaining == 0) return@synchronized null
                                             if (weakGraceJob === coroutineContext[Job]) weakGraceJob = null
                                             earlySnapshotLocked()
@@ -2738,14 +2779,11 @@ class PlaybackService(
         if (head != null) early(head)
         val results = jobs.map { it.await() }
         val found = results.flatMap { it.getOrElse { emptyList() } }
-        if (found.isEmpty() && sites.all { it.api == BUNDLED_DRPY_JS_API }) {
-            val messages = results.map { it.exceptionOrNull()?.message.orEmpty() }
-            if (messages.all { "站点请求失败（HTTP 403）" in it }) throw IllegalStateException(Copy.Extra.DRPY_ACCESS_DENIED)
-            if (messages.all { "drpy 二级没有返回影片信息" in it }) throw IllegalStateException(Copy.Extra.DRPY_MISSING_DETAIL)
-        }
-        if (found.isEmpty() && synchronized(lock) { successes == 0 }) {
-            val needsApproval = synchronized(lock) { approvalErrors > 0 && approvalErrors == failedCount }
-            throw IllegalStateException(if (needsApproval) Copy.Extra.PLUGIN_APPROVAL_REQUIRED else Copy.Extra.UNAVAILABLE)
+        if (found.isEmpty()) {
+            val needsApproval = synchronized(lock) { approvalErrors > 0 && approvalErrors == failedCount && successes == 0 }
+            if (needsApproval) throw IllegalStateException(Copy.Extra.PLUGIN_APPROVAL_REQUIRED)
+            lookup.drpyError?.let { throw IllegalStateException(it) }
+            if (synchronized(lock) { successes == 0 }) throw IllegalStateException(Copy.Extra.UNAVAILABLE)
         }
         if (rankOutput) rankCandidates(found, order) else found
     }
@@ -2847,8 +2885,7 @@ class PlaybackService(
         }
 
         val headReady = CompletableDeferred<List<Candidate>?>()
-        val headLock = Any()
-        val got = ArrayList<Candidate>()
+        val got = lookup.builtInResults
         val awaited = synchronized(lock) {
             enabled.filter { !failures.containsKey(it.key) }.map { it.key }.toHashSet()
         }
@@ -2861,7 +2898,7 @@ class PlaybackService(
                 val res = runCatching { ask(source) }
                 currentCoroutineContext().ensureActive()
                 var completeWith: List<Candidate>? = null
-                synchronized(headLock) {
+                synchronized(got) {
                     awaited.remove(source.key)
                     remaining--
                     val value = res.getOrNull()
@@ -2873,7 +2910,7 @@ class PlaybackService(
                                 PlaybackMatchers.catalogueNumbers(verified, hints.totalEpisodes, pending = true).isNotEmpty())
                             graceJob = launch {
                                 delay(if (confirmed) minOf(searchGraceMs, 300L) else searchGraceMs)
-                                val snap = synchronized(headLock) { got.toList() }
+                                val snap = synchronized(got) { got.toList() }
                                 headReady.complete(snap)
                             }
                         }
@@ -2910,7 +2947,11 @@ class PlaybackService(
         }
         if (found.isEmpty() && stumbled.isNotEmpty()) {
             delay(requeryDelayMs)
-            val again = stumbled.map { s -> async(Dispatchers.IO) { runCatching { ask(s) } } }.map { it.await() }
+            val again = stumbled.map { source ->
+                async(Dispatchers.IO) {
+                    runCatching { ask(source) }.onSuccess { rows -> synchronized(got) { got.addAll(rows) } }
+                }
+            }.map { it.await() }
             found = again.flatMap { it.getOrElse { emptyList() } }
             val stillSilent = ArrayList<PlaySource>()
             for (s in silent) {

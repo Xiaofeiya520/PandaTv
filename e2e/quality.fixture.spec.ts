@@ -42,6 +42,67 @@ test('IPTV desktop refreshes a pasted TVBox subscription and retains channels af
   expect(network.calls.filter(call => call.path === '/iptv')).toHaveLength(3)
 })
 
+test('IPTV keeps a paused channel silent across line changes and resumes on demand', async () => {
+  const { page } = desktop
+  await page.evaluate(async () => {
+    await window.panda.live.change({ type: 'save', name: '双线路',
+      input: '新闻,https://b.media.qa.example.org/one.mp4#https://c.media.qa.example.org/two.mp4' })
+    location.hash = '#/live'
+  })
+  const video = page.locator('.live-video video')
+  await expect(page.locator('.live-now b')).toHaveText('直播中')
+  await video.hover()
+  await page.getByRole('button', { name: '暂停', exact: true }).click()
+  await expect(video).toHaveJSProperty('paused', true)
+  const first = await video.elementHandle()
+  await page.getByLabel('播放线路').selectOption('1')
+  await expect.poll(() => first!.evaluate((v: HTMLVideoElement) => v.isConnected)).toBe(false)
+  await expect(page.locator('.live-center[role=status]')).toHaveCount(0)
+  await expect(video).toHaveJSProperty('paused', true, { timeout: 2000 })
+  await page.getByRole('button', { name: '继续观看' }).click()
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(.3)
+  await expect(page.getByLabel('播放线路')).toHaveValue('1')
+})
+
+test('IPTV discards native range input after a resize interrupts a replay drag', async () => {
+  const { page, app } = desktop
+  await page.evaluate(async () => {
+    await window.panda.live.change({ type: 'save', name: '回放', input: '新闻,https://b.media.qa.example.org/movie.mp4' })
+    location.hash = '#/live'
+  })
+  const video = page.locator('.live-video video')
+  await expect(page.locator('.live-now b')).toHaveText('直播中')
+  await video.hover()
+  await page.getByRole('button', { name: '暂停', exact: true }).click()
+  await page.locator('.live-replay-open').click()
+  const scrub = page.getByRole('slider', { name: '回放进度' })
+  const clock = () => video.evaluate((v: HTMLVideoElement) => v.currentTime)
+  const thumb = () => scrub.evaluate((el: HTMLInputElement) => el.valueAsNumber)
+  const before = await clock()
+  const bar = (await scrub.boundingBox())!
+  const y = bar.y + bar.height / 2
+  await page.mouse.move(bar.x + bar.width * .8, y)
+  await page.mouse.down()
+  try {
+    expect(await thumb()).toBeGreaterThan(before + 10)
+    await app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0]
+      const [width, height] = window.getSize()
+      window.setSize(width, height - 15)
+    })
+    await expect.poll(thumb).toBeCloseTo(before, 1)
+    await page.keyboard.press('Shift')
+    await page.mouse.move(bar.x + bar.width * .3, y, { steps: 4 })
+    expect(await clock()).toBeCloseTo(before, 1)
+    expect(await thumb()).toBeCloseTo(before, 1)
+  } finally { await page.mouse.up() }
+  expect(await clock()).toBeCloseTo(before, 1)
+  await scrub.press('ArrowRight')
+  await expect.poll(clock).toBeCloseTo(before + .1, 1)
+  await scrub.click({ position: { x: Math.round(bar.width / 2), y: 12 } })
+  await expect.poll(clock).toBeGreaterThan(before + 10)
+})
+
 test('IPTV desktop imports, fails over, reloads a rolling HLS manifest and releases the player', async () => {
   const { page, app, network } = desktop
   await page.locator('a[href="#/settings"]').click()
@@ -64,9 +125,20 @@ test('IPTV desktop imports, fails over, reloads a rolling HLS manifest and relea
   await expect(page.locator('.live-manage')).toHaveCount(0)
   await page.locator('.live-video').hover()
   await page.getByRole('button', { name: '暂停', exact: true }).click()
-  await page.getByRole('button', { name: '回放', exact: true }).click()
+  const replay = page.getByRole('button', { name: '回放', exact: true })
+  await replay.click()
+  const panel = page.getByRole('dialog', { name: '回放' })
+  await expect(panel.getByRole('button', { name: '关闭回放' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await expect(replay).toBeFocused()
+  await page.keyboard.press('Enter')
   const scrub = page.getByRole('slider', { name: '回放进度' })
   await expect(scrub).toBeVisible()
+  await panel.getByRole('button', { name: '回到直播' }).press('Shift+Tab')
+  await expect(panel.locator(':focus')).toHaveCount(1)
+  await page.keyboard.press('Tab')
+  await expect(panel.getByRole('button', { name: '回到直播' })).toBeFocused()
   const clock = () => page.locator('.live-video video').evaluate((v: HTMLVideoElement) => v.currentTime)
   const thumb = () => scrub.evaluate((input: HTMLInputElement) => input.valueAsNumber)
   const before = await clock()
@@ -225,7 +297,7 @@ test('settings checks and downloads the published platform installer through the
   const destination = join(dir, 'user-data', 'updates', expectedAsset)
   await page.locator('a[href="#/settings"]').click()
   await page.getByRole('button', { name: t.settings.checkUpdate }).click()
-  await expect(page.getByText('发现新版本 9.9.0')).toBeVisible({ timeout: 5000 })
+  await expect(page.getByRole('heading', { name: '发现新版本 9.9.0' })).toBeVisible({ timeout: 5000 })
   await expect(page.getByRole('button', { name: extra.openReleases })).toBeVisible()
   await screenshot(page, join(dir, 'settings-update.png'), app)
   await page.getByRole('button', { name: extra.updateDownload }).click()
@@ -239,6 +311,31 @@ test('settings checks and downloads the published platform installer through the
   await dialog.getByRole('button', { name: t.action.cancel }).click()
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: actionLabel })).toBeVisible()
+})
+
+test('update dialog resumes the same verified package after pause', async () => {
+  const { app, page, network } = desktop
+  const preview = process.env.PANDA_UPDATE_PREVIEW
+  network.state.updateBody = Buffer.alloc(16 * 1024 * 1024, 23)
+  await resize(app, 1200, 800)
+  await page.locator('a[href="#/settings"]').click()
+  await page.getByRole('button', { name: t.settings.checkUpdate }).click()
+  const popup = page.getByRole('dialog')
+  await expect(popup).toContainText('断点续传')
+  if (preview) await screenshot(page, join(preview, 'desktop-available.png'), app)
+  await popup.getByRole('button', { name: extra.updateDownload }).click()
+  const percent = async () => Number(await popup.getByRole('progressbar').getAttribute('aria-valuenow'))
+  await expect.poll(percent).toBeGreaterThan(34)
+  if (preview) await screenshot(page, join(preview, 'desktop.png'), app)
+  await popup.getByRole('button', { name: '暂停下载' }).click()
+  await expect(popup.getByRole('status')).toHaveText('已暂停')
+  const saved = await percent()
+  if (preview) await screenshot(page, join(preview, 'desktop-paused.png'), app)
+  await popup.getByRole('button', { name: '继续下载' }).click()
+  await expect(page.getByRole('alertdialog')).toBeVisible({ timeout: 12000 })
+  const request = network.calls.find(call => call.range?.match(/^bytes=[1-9]\d*-$/))
+  expect(Number(request?.range?.slice(6, -1))).toBeGreaterThanOrEqual(network.state.updateBody.length * saved / 100)
+  await page.getByRole('button', { name: t.action.cancel }).click()
 })
 
 test('desktop imports local and remote DRPY scripts, refreshes and plays while built-in DRPY is disabled', async () => {
@@ -783,15 +880,28 @@ test('a manual line choice takes priority while automatic recovery is probing', 
   } finally { releaseB(); releaseC() }
 })
 
+async function seekBeforeDamagedSegment() {
+  const { page } = desktop
+  const seek = page.locator('.seek')
+  // Idle controls are inert. Wake them and seek to 60s even if a slow start
+  // would put a relative PageUp past segment-032 (64–66s).
+  await hoverPlayerLocator(page, seek)
+  const position = await seek.evaluate(bar => ({
+    x: bar.clientWidth * 60 / Number(bar.getAttribute('aria-valuemax')),
+    y: bar.clientHeight / 2,
+  }))
+  await seek.click({ position })
+}
+
 test('a decoder error after an HLS seek resumes at the interrupted position', async () => {
   const { page, network } = desktop
-  network.state.damagedSegments = ['segment-032.ts']
+  network.state.damagedSegment = { file: 'segment-032.ts', persistent: false, hits: 0 }
   await openFixturePlayer(page)
   const current = () => page.evaluate(() => window.panda.data.sources('db-2001', 1).then(s => s.current))
   const original = await current()
-  await page.locator('.seek').press('PageUp')
+  await seekBeforeDamagedSegment()
   await playing(page, 66, 25000)
-  expect(network.state.damagedSegments).toEqual([])
+  expect(network.state.damagedSegment).toMatchObject({ source: original, hits: 1 })
   expect(await current()).toBe(original)
   await expect(page.locator('.player__error')).toBeHidden()
   await page.keyboard.press('k')
@@ -801,14 +911,15 @@ test('a decoder error after an HLS seek resumes at the interrupted position', as
 
 test('repeated HLS decode errors switch to a working source without restarting the episode', async () => {
   const { page, network } = desktop
-  network.state.damagedSegments = ['segment-032.ts', 'segment-032.ts']
+  network.state.damagedSegment = { file: 'segment-032.ts', persistent: true, hits: 0 }
   await openFixturePlayer(page)
   const current = () => page.evaluate(() => window.panda.data.sources('db-2001', 1).then(s => s.current))
   const original = await current()
-  await page.locator('.seek').press('PageUp')
+  await seekBeforeDamagedSegment()
   await expect.poll(current, { timeout: 30000 }).toBe(original === 'b' ? 'c' : 'b')
   await playing(page, 66, 15000)
-  expect(network.state.damagedSegments).toEqual([])
+  expect(network.state.damagedSegment.source).toBe(original)
+  expect(network.state.damagedSegment.hits).toBeGreaterThanOrEqual(2)
 })
 
 test('HLS recovery resumes at the requested position and can reuse a repaired line after stable playback', async () => {
@@ -883,8 +994,9 @@ test('actual settings, channel layout and modal controls remain readable at supp
   }
   await resize(app, 1080, 640)
   await page.getByRole('switch', { name: '自动播放下一集' }).click()
-  await page.getByRole('button', { name: t.settings.quality, exact: true }).click()
-  await page.getByRole('menuitemradio', { name: '720P', exact: true }).click()
+  await expect(page.getByRole('button', { name: t.settings.quality, exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: t.settings.speed, exact: true }).click()
+  await page.getByRole('menuitemradio').first().click()
   await page.locator('a[href="#/channel/movie"]').click()
   await page.locator('.grid .card').first().waitFor()
   const cards = await page.locator('.grid .card').evaluateAll(cards => cards.slice(0, 6).map(e => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width } }))

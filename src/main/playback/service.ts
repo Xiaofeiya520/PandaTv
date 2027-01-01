@@ -26,7 +26,7 @@ import { checkRoutePool, customMediaScope, enabledSources, isCustomSource, type 
 import { isBuiltinDrpy, isDrpy } from '../../shared/drpy-manifest'
 import type { PlaybackRouteSource } from '../../shared/playback-routes'
 import { readRoute } from './custom-routes'
-import { drpyCatalogueError, EpisodeLoginRequiredError, JS_PLUGIN_CATALOGUE_TIMEOUT_MS, type LocalSpiders } from '../../shared/local-spiders'
+import { drpyCatalogueError, EpisodeLoginRequiredError, JS_PLUGIN_CATALOGUE_TIMEOUT_MS, preferredDrpyError, type LocalSpiders } from '../../shared/local-spiders'
 import { beginPlaybackMetric } from '../../shared/playback-metrics'
 import { episodeCatalogueNumbers, episodeCatalogueReference } from '../../shared/episode-catalogue'
 import { matchesPlaybackLine, playbackLineKey, playbackSourceChoices, playbackSourceKey } from '../../shared/playback-sources'
@@ -774,7 +774,9 @@ export class PlaybackService {
     checkRoutePool(pool)
     // Automatic recovery reaches the addresses that health ranking has set back, too: a line
     // that actually failed in the player has to be used up before the player is told so.
-    const allowCooled = options.userRetry || options.tryCooledLast || recovering
+    // A slower runner-up from the previous episode may be the only working
+    // line for this one. Give it a turn only after the confirmed line failed.
+    const allowCooled = options.userRetry || options.tryCooledLast || recovering || sameLine.some(attempt => failed.has(attempt))
     const cooled = all.filter(attempt => untried(attempt) && !eligible(attempt) && (allowCooled || isDrpy(attempt.source)))
     for (const group of byRoute(cooled)) {
       if (group.length) { try { return await contest(group) } catch { checkRoutePool(pool) } }
@@ -875,7 +877,7 @@ export class PlaybackService {
         const reading = mp4Duration(head)
         // A fresh address each time: Chromium can retain a native media read that failed even
         // for a no-store response, so reusing the same proxy URL would replay that failure.
-        const url = this.options.proxy.registerMedia(episode.url, source, { fresh: true, rules, headerOrigin })
+        const url = this.options.proxy.registerMedia(episode.url, source, { fresh: true, mp4: true, rules, headerOrigin })
         return { playback: { url, format: 'mp4', sourceKey: source.key, duration: reading.seconds ?? undefined, durationSource: reading.source, ...mp4Chapters(head, reading.seconds) }, whole: Promise.resolve(), margin: () => undefined, received: () => head.length }
       }
       let current = episode.url; let selected: Quality | undefined; let qualities: Quality[] | undefined; let preserveTimeline = false
@@ -1071,6 +1073,7 @@ export class PlaybackService {
   private async searchCandidates(item: MediaItem, hints: WorkHints, pool: RoutePool | undefined, onUpdate: (items: Candidate[]) => void): Promise<Catalogue> {
     let successes = 0
     let catalogueError: Error | undefined
+    const scriptIssues: string[] = []
     type SearchSource = { source: PlaySource; rules: SourceRules }
     const ask = ({ source, rules }: SearchSource, queuedSignal?: AbortSignal) => (isCustomSource(source) ? this.customLimiter : this.limiter).run(async () => {
       checkRoutePool(pool)
@@ -1133,7 +1136,11 @@ export class PlaybackService {
         return found
       } catch (error) {
         checkRoutePool(pool)
-        if (isDrpy(source) && drpyCatalogueError(error)) throw error
+        const issue = isDrpy(source) && drpyCatalogueError(error)
+        if (issue) {
+          scriptIssues.push(issue)
+          throw error
+        }
         const before = this.failures.get(source.key)
         const count = (before?.count ?? 0) + 1
         // A source this network cannot reach has been gone all along: it is not waited for.
@@ -1248,12 +1255,10 @@ export class PlaybackService {
         silent = silent.filter(answer => { const at = stumbled.indexOf(answer); return at < 0 || again[at]!.status === 'rejected' })
       }
       if (!found.length) {
-        if (catalogueError) throw catalogueError
         // Availability, playback and the picker share this short-lived verdict.
-        const issues = answers.map(({ result }) => result.status === 'rejected' ? drpyCatalogueError(result.reason) : undefined)
-        if (issues.length && issues.every(issue => issue && issue === issues[0])) {
-          return { items: [], catalogueError: new Error(issues[0]) }
-        }
+        const scriptError = preferredDrpyError(scriptIssues)
+        if (scriptError) return { items: [], catalogueError: scriptError }
+        if (catalogueError) throw catalogueError
         if (!answers.length) throw new Error(pool?.builtInEnabled === false ? extra.customRouteNoneEnabled : extra.sourceUnavailable)
         // A recently silent catalogue may carry the work. Wait for it again on the next lookup.
         const unanswered = silent.some(({ source }) => { const failure = this.failures.get(source.key); return !failure || Date.now() - failure.since < SOURCE_GONE_AFTER })

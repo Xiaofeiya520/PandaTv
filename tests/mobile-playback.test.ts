@@ -167,6 +167,26 @@ describe('MobilePlaybackService regressions', () => {
     vi.restoreAllMocks()
   })
 
+  it.each(['search', 'detail'])('keeps the official HTTP 403 during %s when other sources are empty and retries after recovery', async stage => {
+    const source = officialDrpySource('ikanpp-official', 512)
+    const read = mockOfficialSources()
+    const run: LocalSpiders['run'] = (site, call, signal) => {
+      if (call.action === stage) return Promise.reject(new Error('站点请求失败（HTTP 403）'))
+      return read(site, call, signal)
+    }
+    const entries: string[] = []
+    mocks.proxyFetch.mockImplementation(async (url: string) => url === SOURCE_RULES_URL
+      ? { status: 200, url, text: rulesManifest } : vodResponse(url, entries))
+    const service = makeOfficialService([source], run)
+    await expect(service.availability(show.id)).rejects.toThrow(extra.drpyAccessDenied)
+    await expect(service.sources(show.id, 2)).rejects.toThrow(extra.drpyAccessDenied)
+    await expect(service.playback(show.id, 2)).rejects.toThrow(extra.drpyAccessDenied)
+    entries.push('第1集$https://media.example.org/1.mp4', '第2集$https://media.example.org/2.mp4')
+    await expect(service.availability(show.id, 2, undefined, true)).resolves.toEqual({ episodes: 2 })
+    stubFetch(async () => new Response(mp4Bytes))
+    expect((await service.playback(show.id, 2)).url).toContain('2.mp4')
+  })
+
   it.each([false, true])('plays a partial catalogue when a failed detail appears before the valid record: %s', async failedFirst => {
     const routes = new CustomRoutes({ read: () => null, write: () => {} }, async () => { throw Error('Unexpected import request') })
     const { routes: [route] } = await routes.add('partial', JSON.stringify({ sites: [
@@ -255,6 +275,33 @@ describe('MobilePlaybackService regressions', () => {
     await expect(service.playback(show.id, 1)).rejects.toThrow()
     expect((await service.health(show.id)).globals.find(row => row.sourceKey === 'mixed'))
       .toMatchObject({ cooled: true, failure: { catalogue: 1 } })
+  })
+
+  it('can continue with a cooled backup after the decoded line fails on the next episode', async () => {
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      const key = new URL(url).hostname.split('.')[0]
+      return vodResponse(url, [
+        '第1集$https://media.example.org/' + key + '-1.mp4',
+        '第2集$https://media.example.org/' + key + '-2.mp4',
+      ])
+    })
+    const opened: string[] = []
+    stubFetch(async url => {
+      const path = new URL(new URL(url).searchParams.get('u')!).pathname
+      opened.push(path)
+      if (path === '/mixed-1.mp4') return new Response(null, { status: 404 })
+      if (path === '/num-2.mp4') return new Response(null, { status: 404 })
+      return new Response(mp4Bytes)
+    })
+    const service = makeService()
+    const first = await service.playback(show.id, 1)
+    expect(first.sourceKey).toBe('num')
+    await service.confirmPlayback(show.id, 1, first.lineKey!)
+    expect((await service.health(show.id)).globals.find(row => row.sourceKey === 'mixed')?.cooled).toBe(true)
+    opened.length = 0
+    expect((await service.playback(show.id, 2)).sourceKey).toBe('mixed')
+    expect(opened).toEqual(['/num-2.mp4', '/mixed-2.mp4'])
   })
 
   it('lets a manually selected episode try a cooled source after healthy candidates are exhausted', async () => {
@@ -1029,6 +1076,22 @@ describe('MobilePlaybackService regressions', () => {
       expect(sources.list[0].key).toBe('mixed')
       expect(sources.current).toBe('num')
     } finally { clock.mockRestore() }
+  })
+
+  it.each(['android', 'ios', 'ipados'])('preserves a sole 4K rendition without a redundant selector on %s', async platform => {
+    mocks.platform = platform
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      if (url.endsWith('master.m3u8')) return { status: 200, url,
+        text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160\nuhd.m3u8\n' }
+      if (url.endsWith('uhd.m3u8')) return { status: 200, url, text: '#EXTM3U\n#EXTINF:6,\nuhd.ts\n#EXT-X-ENDLIST\n' }
+      return vodResponse(url, url.includes('mixed.example') ? ['第1集$https://media.example.org/master.m3u8'] : [])
+    })
+    stubFetch(async () => new Response(new Uint8Array(188).fill(0x47)))
+    const playback = await makeService().playback(show.id, 1)
+    expect(playback.quality).toBe('4K')
+    expect(playback.qualities).toBeUndefined()
+    expect(mocks.registerPlaylist.mock.calls[0]?.[0]).toContain(encodeURIComponent('https://media.example.org/uhd.ts'))
   })
 
   it('only proxies the first playable segment of each HLS candidate before choosing a line', async () => {
